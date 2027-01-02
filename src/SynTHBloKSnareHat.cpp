@@ -4,6 +4,15 @@
 #include <cmath>
 #include <atomic>
 
+namespace {
+struct SnareMemo {
+    float a = NAN, b = NAN, out = 0.f;
+    template <typename F> float operator()(float x, F f) { if (!(x == a)) { a = x; out = f(x); } return out; }
+    template <typename F> float operator()(float x, float y, F f) { if (!(x == a && y == b)) { a = x; b = y; out = f(x, y); } return out; }
+};
+
+}
+
 struct SynTHBloKSnareHat : Module {
     enum ParamIds {
         TUNE_PARAM, SNAP_PARAM, SDEC_PARAM,
@@ -89,6 +98,9 @@ struct SynTHBloKSnareHat : Module {
         return 1.f - params[ACCENT_PARAM].getValue() * (1.f - v);
     }
 
+    unsigned lightTick = 0;
+    SnareMemo mSdec, mPit, mBody, mNoise, mHp, mLp, mGain, mNorm, mCdec, mOdec, mHat, mHhp;
+
     void process(const ProcessArgs& args) override {
         const float dt = args.sampleTime;
         const float TWO_PI = 6.28318530718f;
@@ -103,32 +115,32 @@ struct SynTHBloKSnareHat : Module {
         if (goC) { hVel = velFrom(inputs[CHAT_INPUT].getVoltage()); hE = 1.f; hatIsOpen = false; }
         if (goO) { hVel = velFrom(inputs[OHAT_INPUT].getVoltage()); hE = 1.f; hatIsOpen = true; }
 
-        float decS = 0.06f * std::pow(8.33f, params[SDEC_PARAM].getValue());
+        float decS = 0.06f * mSdec(params[SDEC_PARAM].getValue(), [](float v) { return std::pow(8.33f, v); });
         float tune = params[TUNE_PARAM].getValue();
-        sPitch *= std::exp(-dt / 0.012f);
+        sPitch *= mPit(dt, [](float d) { return std::exp(-d / 0.012f); });
         float f1 = std::min(tune * (1.f + 0.8f * sPitch), 0.45f * sr);
         float f2 = std::min(tune * 1.62f * (1.f + 0.5f * sPitch), 0.45f * sr);
         sPh1 += f1 * dt; sPh1 -= std::floor(sPh1);
         sPh2 += f2 * dt; sPh2 -= std::floor(sPh2);
-        sBodyE *= std::exp(-6.9078f * dt / (decS * 0.55f));
-        sNoiseE *= std::exp(-6.9078f * dt / decS);
-        float body = (std::sin(TWO_PI * sPh1) * 0.7f + std::sin(TWO_PI * sPh2) * 0.3f) * sBodyE;
+        sBodyE *= mBody(dt, decS, [](float d, float s) { return std::exp(-6.9078f * d / (s * 0.55f)); });
+        sNoiseE *= mNoise(dt, decS, [](float d, float s) { return std::exp(-6.9078f * d / s); });
+        float body = sBodyE > 1e-12f ? (std::sin(TWO_PI * sPh1) * 0.7f + std::sin(TWO_PI * sPh2) * 0.3f) * sBodyE : 0.f;
 
         float n = random::uniform() * 2.f - 1.f;
 
         float bodyK = params[BODY_PARAM].getValue();
         float hpFc = 400.f + 2200.f * bodyK;
-        float hpA = 1.f - std::exp(-TWO_PI * std::min(hpFc, 0.45f * sr) * dt);
+        float hpA = mHp(std::min(hpFc, 0.45f * sr), dt, [](float c, float d) { return 1.f - std::exp(-6.28318530718f * c * d); });
         nLp += (n - nLp) * hpA;
         float nHi = n - nLp;
         float lpFc = 3500.f + 9000.f * bodyK;
-        float lpA = 1.f - std::exp(-TWO_PI * std::min(lpFc, 0.45f * sr) * dt);
+        float lpA = mLp(std::min(lpFc, 0.45f * sr), dt, [](float c, float d) { return 1.f - std::exp(-6.28318530718f * c * d); });
         nHp += (nHi - nHp) * lpA;
         float noise = nHp * sNoiseE * params[SNAP_PARAM].getValue() * 1.6f;
 
         float sx = (body * (1.f - 0.35f * params[SNAP_PARAM].getValue()) + noise) * sVel;
-        float g = std::pow(10.f, params[DRIVE_PARAM].getValue() * 24.f / 20.f);
-        sx = std::tanh(g * sx) / std::tanh(g);
+        float g = mGain(params[DRIVE_PARAM].getValue(), [](float v) { return std::pow(10.f, v * 24.f / 20.f); });
+        sx = sx == 0.f ? 0.f : std::tanh(g * sx) / mNorm(g, [](float v) { return std::tanh(v); });
         float snare = sx * 5.f * params[SLEVEL_PARAM].getValue();
 
         static const float R[6] = {205.3f, 304.4f, 369.6f, 522.7f, 540.0f, 800.0f};
@@ -140,12 +152,12 @@ struct SynTHBloKSnareHat : Module {
             sq += (hPh[i] < 0.5f) ? 1.f : -1.f;
         }
         sq *= (1.f / 6.f);
-        float cDec = 0.010f * std::pow(15.f, params[HDEC_PARAM].getValue());
-        float oDec = 0.150f * std::pow(8.f, params[OPEN_PARAM].getValue());
+        float cDec = 0.010f * mCdec(params[HDEC_PARAM].getValue(), [](float v) { return std::pow(15.f, v); });
+        float oDec = 0.150f * mOdec(params[OPEN_PARAM].getValue(), [](float v) { return std::pow(8.f, v); });
         float hd = hatIsOpen ? oDec : cDec;
-        hE *= std::exp(-6.9078f * dt / hd);
+        hE *= mHat(dt, hd, [](float d, float s) { return std::exp(-6.9078f * d / s); });
         float hpF = 3000.f + 7000.f * params[HTONE_PARAM].getValue();
-        float ha = 1.f - std::exp(-TWO_PI * std::min(hpF, 0.45f * sr) * dt);
+        float ha = mHhp(std::min(hpF, 0.45f * sr), dt, [](float c, float d) { return 1.f - std::exp(-6.28318530718f * c * d); });
         hHp1 += (sq - hHp1) * ha;
         float h1 = sq - hHp1;
         hHp2 += (h1 - hHp2) * ha;
@@ -159,6 +171,7 @@ struct SynTHBloKSnareHat : Module {
         outputs[MIX_OUTPUT].setVoltage(lim(snare + hat));
         lights[TRIG_LIGHT].setSmoothBrightness(std::max(sNoiseE, hE), dt);
 
+        if (lightTick++ & 15) return;
         for (int i = 0; i < 12; i++) setParamLED(KNOB_LIGHT + i * 3, paramQuantities[i]->getScaledValue());
         setSignalLED(JACK_LIGHT + 0 * 3, inputs[SNARE_INPUT].getVoltage());
         setSignalLED(JACK_LIGHT + 1 * 3, inputs[CHAT_INPUT].getVoltage());
